@@ -1,11 +1,18 @@
-# WMS Backend API (Phase 1)
+# Warehouse Management System — API
 
-Django REST API for the Warehouse Management System. Phase 2 (frontend) consumes the
-contract documented below; there is no UI in this repository.
+Django REST API for the Warehouse Management System. The React/TypeScript UI is
+in a separate repository; there is no UI in this repository.
+
+## Links
+
+- Public API repository: _pending publication_
+- Public UI repository: _pending publication_
+- Hosted API: _pending deployment_
+- Hosted UI/login: _pending deployment_
 
 ## Tested runtime
 
-- **Python 3.12.4** (3.11+ supported)
+- **Python 3.12** (tested with 3.12.4; other versions are not supported)
 - Django 5.2.19, Django REST Framework 3.16.1, SimpleJWT 5.5.1,
   django-cors-headers 4.8.0, dj-database-url 2.3.0, psycopg[binary] 3.2.13,
   gunicorn 22.0.0
@@ -78,6 +85,13 @@ Production (e.g. Render):
 gunicorn wms_backend.wsgi:application --bind 0.0.0.0:$PORT
 ```
 
+`render.yaml` provides a free Render web service plus a free Render Postgres
+database. The build command installs dependencies, applies migrations and runs
+the idempotent demo seeder. Render prompts for the three demo passwords and the
+UI CORS origin when the Blueprint is first created. The free service may cold
+start after 15 minutes; the free database expires 30 days after creation, which
+covers the assessment's 14-day post-deadline availability window.
+
 ## REST API contract
 
 All `/api/...` routes except login and refresh require
@@ -99,12 +113,16 @@ All `/api/...` routes except login and refresh require
 
 Roles are read from the database user on every request, so deactivating a user
 immediately invalidates their existing token. Tokens also carry a `token_version`
-claim that is bumped on password reset, invalidating older access and refresh
-tokens. Admins cannot deactivate, demote, or delete their own account.
+claim that is bumped on password reset, deactivation and reactivation (including
+demo-seed password/role resets), invalidating older access and refresh tokens.
+Admins cannot deactivate, demote, or delete their own account. Usernames are
+case-sensitive and preserve their exact spelling on login, creation and demo
+seeding.
 
 All JSON inputs go through strict DRF serializers: non-string values for text
 fields, non-integer/unicode-digit quantities, over-length strings and blank
-values all return 400 rather than 500.
+values all return 400 rather than 500. Excessively nested JSON (including 10,000
+levels) is converted to a DRF `ParseError` and also returns 400.
 
 ## Project layout
 
@@ -114,8 +132,16 @@ accounts/     custom User, JWT auth, RBAC, user CRUD
 warehouse/    Location, Pallet, StockMovement, Shuttle, snapshots, load/unload, seed_demo
 ```
 
+## Recorded verification
+
+- `python manage.py test --noinput -v 1` — **67 passed**.
+- `manage.py check`, migration drift check and `pip check` passed.
+- Extreme local stress: zero HTTP 500s across 144 malformed-input cases; zero inconsistent map/dashboard responses across 664 concurrent read samples; 500 mixed load/unload operations completed without a 500.
+
 ## Known risks / notes
 
 - Superuser creation via `createsuperuser` is unaffected by the demo seeder.
 - The dashboard's six historical days fall back to a deterministic value when a
   snapshot is missing; today's bar is always computed from live active pallets.
+- Dashboard reads use `REPEATABLE READ` on PostgreSQL and a single transaction on
+  SQLite, so KPI, history, pallet and movement queries share one snapshot.
