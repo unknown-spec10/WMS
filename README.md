@@ -5,8 +5,8 @@ in a separate repository; there is no UI in this repository.
 
 ## Links
 
-- Public API repository: _pending publication_
-- Public UI repository: _pending publication_
+- Public API repository: https://github.com/unknown-spec10/WMS
+- Public UI repository: https://github.com/unknown-spec10/WMS-UI
 - Hosted API: _pending deployment_
 - Hosted UI/login: _pending deployment_
 
