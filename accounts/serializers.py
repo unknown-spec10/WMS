@@ -21,6 +21,10 @@ class LoginSerializer(serializers.Serializer):
     password = StrictCharField(max_length=128)
 
 
+class RefreshSerializer(serializers.Serializer):
+    refresh = StrictCharField(max_length=4096)
+
+
 class UserReadSerializer(serializers.ModelSerializer):
     class Meta:
         model = User

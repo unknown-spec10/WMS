@@ -84,8 +84,13 @@ def location_payload(location):
     }
 
 
-def build_history(today):
-    """Six snapshot days plus a live 'today' bar; exactly 7 entries always."""
+def build_history(today, occupied=None, free=None):
+    """Six snapshot days plus a live 'today' bar; exactly 7 entries always.
+
+    Callers that already hold a consistent occupancy count pass it in so today's
+    bar can never disagree with their KPI or pallet list.
+    """
+    live_occupied, live_free = occupied, free
     snapshots = {
         item.date: item
         for item in DailyOccupancySnapshot.objects.filter(
@@ -98,24 +103,25 @@ def build_history(today):
         snapshot = snapshots.get(day)
         if snapshot is None:
             # Deterministic fallback so the chart never has a gap.
-            occupied = 8 + int(day.strftime("%Y%m%d")) % 8
+            day_occupied = 8 + int(day.strftime("%Y%m%d")) % 8
         else:
-            occupied = snapshot.occupied_count
+            day_occupied = snapshot.occupied_count
         history.append(
             {
                 "date": day.isoformat(),
-                "occupied": occupied,
-                "free": TOTAL_STORAGE - occupied,
+                "occupied": day_occupied,
+                "free": TOTAL_STORAGE - day_occupied,
                 "is_live": False,
             }
         )
 
-    occupied, free = occupancy_counts()
+    if live_occupied is None:
+        live_occupied, live_free = occupancy_counts()
     history.append(
         {
             "date": today.isoformat(),
-            "occupied": occupied,
-            "free": free,
+            "occupied": live_occupied,
+            "free": live_free,
             "is_live": True,
         }
     )
@@ -144,18 +150,24 @@ class WarehouseSummaryView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
-        occupied, free = occupancy_counts()
-        # Reverse OneToOne is joinable, so a single query fetches pallet details
-        # for all 25 cells instead of one query per occupied cell.
-        locations = Location.objects.select_related("active_pallet").all()
+        # One query, one materialized list: the summary is derived from exactly
+        # the same rows returned to the client, so they cannot disagree.
+        locations = list(Location.objects.select_related("active_pallet").all())
+        items = [location_payload(loc) for loc in locations]
+        occupied = sum(
+            1
+            for loc in locations
+            if loc.location_type == Location.LocationType.STORAGE
+            and getattr(loc, "active_pallet", None) is not None
+        )
         return Response(
             {
                 "summary": {
                     "total_storage": TOTAL_STORAGE,
                     "occupied": occupied,
-                    "free": free,
+                    "free": TOTAL_STORAGE - occupied,
                 },
-                "locations": [location_payload(loc) for loc in locations],
+                "locations": items,
             },
             status=status.HTTP_200_OK,
         )
@@ -350,12 +362,22 @@ class DashboardView(APIView):
     permission_classes = (IsAuditorOrAdmin,)
 
     def get(self, request):
-        occupied, free = occupancy_counts()
-        active_pallets = Pallet.objects.filter(is_active=True).select_related("location")
-        recent = (
-            StockMovement.objects.select_related("pallet", "location", "performed_by")
-            .order_by("-timestamp", "-id")[:20]
-        )
+        # One consistent snapshot: all reads happen in a single transaction and
+        # every live count is derived from the same materialized pallet list.
+        with transaction.atomic():
+            active_pallets = list(
+                Pallet.objects.filter(is_active=True).select_related("location")
+            )
+            occupied = len(active_pallets)
+            free = TOTAL_STORAGE - occupied
+            recent = list(
+                StockMovement.objects.select_related("pallet", "location", "performed_by")
+                .order_by("-timestamp", "-id")[:20]
+            )
+            history = build_history(
+                timezone.localdate(), occupied=occupied, free=free
+            )
+
         return Response(
             {
                 "current": {
@@ -363,7 +385,7 @@ class DashboardView(APIView):
                     "occupied": occupied,
                     "free": free,
                 },
-                "history": build_history(timezone.localdate()),
+                "history": history,
                 "active_pallets": PalletSerializer(active_pallets, many=True).data,
                 "recent_movements": StockMovementSerializer(recent, many=True).data,
             },

@@ -1,18 +1,27 @@
 from django.contrib.auth import authenticate, get_user_model
+from django.db import IntegrityError
 from rest_framework import status
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 
 from .permissions import IsAdminRole
 from .serializers import (
     LoginSerializer,
+    RefreshSerializer,
     MeSerializer,
     UserCreateSerializer,
     UserReadSerializer,
     UserUpdateSerializer,
     user_payload,
 )
-from .tokens import VersionedTokenRefreshSerializer, VersionedTokenObtainPairSerializer
+from .tokens import (
+    INVALID_REFRESH_MESSAGE,
+    VersionedTokenObtainPairSerializer,
+    VersionedTokenRefreshSerializer,
+)
 
 User = get_user_model()
 
@@ -49,10 +58,24 @@ class RefreshView(APIView):
     """Public: rotate an access token from a valid refresh token."""
 
     permission_classes = ()
+    # An expired/invalid Authorization header must not affect refresh requests.
+    authentication_classes = ()
 
     def post(self, request):
-        serializer = VersionedTokenRefreshSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        input_serializer = RefreshSerializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+
+        try:
+            serializer = VersionedTokenRefreshSerializer(
+                data={"refresh": input_serializer.validated_data["refresh"]}
+            )
+            serializer.is_valid(raise_exception=True)
+        except (AuthenticationFailed, TokenError, DRFValidationError):
+            return Response(
+                {"detail": INVALID_REFRESH_MESSAGE},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
         return Response(
             {"access": serializer.validated_data["access"]},
             status=status.HTTP_200_OK,
@@ -78,7 +101,14 @@ class UserListCreateView(APIView):
     def post(self, request):
         serializer = UserCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
+        try:
+            user = serializer.save()
+        except IntegrityError:
+            # Another admin created the same username between validation and save.
+            return Response(
+                {"username": ["A user with that username already exists."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         return Response(user_payload(user), status=status.HTTP_201_CREATED)
 
 

@@ -295,6 +295,35 @@ class DashboardTests(APITestCase):
         for day in history:
             self.assertEqual(day["occupied"] + day["free"], 24)
 
+    def test_snapshot_consistency_between_dashboard_and_warehouse(self):
+        for number, cell in (("SNAP-1", "B2"), ("SNAP-2", "C2")):
+            response = self.client.post(
+                "/api/pallets/load/",
+                {
+                    "pallet_number": number,
+                    "barcode": f"BC-{number}",
+                    "product_name": "Snapshot Product",
+                    "quantity": 1,
+                    "destination": cell,
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, 201)
+
+        dashboard = self.client.get("/api/dashboard/").json()
+        live_count = len(dashboard["active_pallets"])
+        self.assertEqual(dashboard["current"]["occupied"], live_count)
+        self.assertEqual(dashboard["current"]["free"], 24 - live_count)
+        self.assertEqual(dashboard["history"][-1]["occupied"], live_count)
+
+        warehouse = self.client.get("/api/warehouse/").json()
+        occupied_cells = [
+            item for item in warehouse["locations"] if item["status"] == "OCCUPIED"
+        ]
+        self.assertEqual(warehouse["summary"]["occupied"], len(occupied_cells))
+        self.assertEqual(warehouse["summary"]["free"], 24 - len(occupied_cells))
+        self.assertEqual(warehouse["summary"]["occupied"], live_count)
+
 
 class SeedCommandTests(APITestCase):
     def test_seed_is_idempotent_and_preserves_live_data(self):
@@ -406,6 +435,14 @@ class StrictInputValidationTests(APITestCase):
                     "/api/pallets/load/", payload, format="json"
                 )
                 self.assertEqual(response.status_code, 400)
+
+    def test_very_long_digit_quantity_returns_400(self):
+        response = self.client.post(
+            "/api/pallets/load/",
+            {**self.base, "quantity": "9" * 5000},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
 
     def test_malformed_unload_payloads_return_400(self):
         for payload in (

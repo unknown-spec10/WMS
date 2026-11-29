@@ -32,8 +32,15 @@ class StrictIntegerField(serializers.IntegerField):
             self.fail("invalid")
         if isinstance(data, int):
             value = data
-        elif isinstance(data, str) and ASCII_DIGITS.fullmatch(data.strip()):
-            value = int(data.strip())
+        elif isinstance(data, str):
+            digits = data.strip()
+            # Guard against Python's int_max_str_digits ValueError (a 500).
+            if len(digits) > 10 or not ASCII_DIGITS.fullmatch(digits):
+                self.fail("invalid")
+            try:
+                value = int(digits)
+            except ValueError:
+                self.fail("invalid")
         else:
             self.fail("invalid")
 

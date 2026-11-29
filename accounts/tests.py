@@ -1,11 +1,13 @@
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import AccessToken
 from wms_backend.test_helpers import versioned_access_token, versioned_refresh_token
 
 from warehouse.models import Location, Pallet, StockMovement
@@ -349,3 +351,31 @@ class ProductionConfigTests(SimpleTestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ImproperlyConfigured", result.stdout + result.stderr)
+
+
+class RefreshHardeningTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="refresh_user", password="Pass12345!", role="TECHNICIAN"
+        )
+
+    def test_malformed_refresh_inputs_never_return_500(self):
+        for value in (1, 2.5, True, "not-a-jwt", "🔒" * 10, "x" * 5000, [], {}):
+            with self.subTest(value=value):
+                response = self.client.post(
+                    "/api/auth/refresh/", {"refresh": value}, format="json"
+                )
+                self.assertIn(response.status_code, (400, 401))
+
+    def test_expired_authorization_header_does_not_block_refresh(self):
+        expired = AccessToken.for_user(self.user)
+        expired.set_exp(lifetime=timedelta(seconds=-60))
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {expired}")
+
+        response = self.client.post(
+            "/api/auth/refresh/",
+            {"refresh": versioned_refresh_token(self.user)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access", response.json())

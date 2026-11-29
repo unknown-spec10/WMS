@@ -1,7 +1,7 @@
 """Version-aware token creation and refresh."""
 
 from django.contrib.auth import get_user_model
-from rest_framework_simplejwt.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.exceptions import AuthenticationFailed, TokenError
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
     TokenRefreshSerializer,
@@ -11,6 +11,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 User = get_user_model()
 
 INVALID_TOKEN_MESSAGE = "Token is no longer valid."
+INVALID_REFRESH_MESSAGE = "Invalid or expired refresh token."
 
 
 class VersionedTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -27,8 +28,12 @@ class VersionedTokenRefreshSerializer(TokenRefreshSerializer):
     """Refuse refresh tokens whose version no longer matches the DB user."""
 
     def validate(self, attrs):
-        data = super().validate(attrs)
-        refresh = RefreshToken(attrs["refresh"])
+        try:
+            data = super().validate(attrs)
+            refresh = RefreshToken(attrs["refresh"])
+        except TokenError as exc:
+            raise AuthenticationFailed(INVALID_REFRESH_MESSAGE) from exc
+
         try:
             user = User.objects.get(pk=refresh.payload["user_id"])
         except (KeyError, User.DoesNotExist):
