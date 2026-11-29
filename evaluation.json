@@ -1,0 +1,8 @@
+{
+  "env": {
+    "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
+    "CORS_ALLOWED_ORIGINS": "{ui_url}"
+  },
+  "setup_commands": ["python manage.py seed_demo"],
+  "ready_path": "/health/"
+}
