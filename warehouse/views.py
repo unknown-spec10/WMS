@@ -1,15 +1,17 @@
 """Warehouse API: health, grid overview, load/unload, shuttle and dashboard."""
 
+import random
+import time
 from datetime import timedelta
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsTechnicianOrAdmin, IsAuditorOrAdmin
+from accounts.permissions import IsAuditorOrAdmin, IsTechnicianOrAdmin
 
 from .models import (
     DailyOccupancySnapshot,
@@ -18,25 +20,34 @@ from .models import (
     Shuttle,
     StockMovement,
 )
-from .serializers import PalletSerializer, StockMovementSerializer
+from .serializers import (
+    LoadSerializer,
+    PalletSerializer,
+    StockMovementSerializer,
+    UnloadSerializer,
+)
 
 TOTAL_STORAGE = 24
+MAX_WRITE_ATTEMPTS = 6
+BUSY_DETAIL = "Warehouse is busy; please retry."
 
 
-def normalize(value):
-    """Trim and upper-case codes/pallet numbers coming from the UI."""
-    return str(value or "").strip().upper()
+class WarehouseBusy(Exception):
+    """Raised when every bounded retry still hit a locked database."""
 
 
-def parse_quantity(value):
-    """Accept an int or a plain digit string; reject bools, floats and junk."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
+def retry_write(operation):
+    """Retry transient SQLite lock errors with short jittered backoff."""
+    for attempt in range(MAX_WRITE_ATTEMPTS):
+        try:
+            return operation()
+        except OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            if attempt == MAX_WRITE_ATTEMPTS - 1:
+                raise WarehouseBusy from exc
+            time.sleep(random.uniform(0.02, 0.1))
 
 
 def occupancy_counts():
@@ -112,12 +123,21 @@ def build_history(today):
 
 
 class HealthView(APIView):
-    """Public readiness probe used by the evaluation harness."""
+    """Public readiness probe including a lightweight database check."""
 
     permission_classes = (AllowAny,)
 
     def get(self, request):
-        return Response({"status": "ok"}, status=status.HTTP_200_OK)
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                cursor.fetchone()
+        except Exception:
+            return Response(
+                {"status": "error", "database": "unavailable"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response({"status": "ok", "database": "ok"}, status=status.HTTP_200_OK)
 
 
 class WarehouseSummaryView(APIView):
@@ -147,26 +167,24 @@ class LoadView(APIView):
     permission_classes = (IsTechnicianOrAdmin,)
 
     def post(self, request):
-        data = request.data
-        pallet_number = normalize(data.get("pallet_number"))
-        barcode = str(data.get("barcode") or "").strip()
-        product_name = str(data.get("product_name") or "").strip()
-        destination = normalize(data.get("destination"))
-        quantity = parse_quantity(data.get("quantity"))
+        serializer = LoadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            return retry_write(lambda: self._load(data, request.user))
+        except WarehouseBusy:
+            return Response(
+                {"detail": BUSY_DETAIL},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
-        errors = {}
-        if not pallet_number:
-            errors["pallet_number"] = "This field is required."
-        if not barcode:
-            errors["barcode"] = "This field is required."
-        if not product_name:
-            errors["product_name"] = "This field is required."
-        if not destination:
-            errors["destination"] = "This field is required."
-        if quantity is None or quantity < 1:
-            errors["quantity"] = "Quantity must be an integer greater than or equal to 1."
-        if errors:
-            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+    @staticmethod
+    def _load(data, user):
+        pallet_number = data["pallet_number"]
+        barcode = data["barcode"]
+        product_name = data["product_name"]
+        quantity = data["quantity"]
+        destination = data["destination"]
 
         try:
             with transaction.atomic():
@@ -214,7 +232,7 @@ class LoadView(APIView):
                     action=StockMovement.Action.LOAD,
                     pallet=pallet,
                     location=location,
-                    performed_by=request.user,
+                    performed_by=user,
                 )
         except IntegrityError:
             # SQLite ignores select_for_update(): the unique constraint fires here.
@@ -242,13 +260,19 @@ class UnloadView(APIView):
     permission_classes = (IsTechnicianOrAdmin,)
 
     def post(self, request):
-        code = normalize(request.data.get("location_code"))
-        if not code:
+        serializer = UnloadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        code = serializer.validated_data["location_code"]
+        try:
+            return retry_write(lambda: self._unload(code, request.user))
+        except WarehouseBusy:
             return Response(
-                {"detail": "location_code is required."},
-                status=status.HTTP_400_BAD_REQUEST,
+                {"detail": BUSY_DETAIL},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
+    @staticmethod
+    def _unload(code, user):
         try:
             with transaction.atomic():
                 try:
@@ -280,7 +304,7 @@ class UnloadView(APIView):
                     action=StockMovement.Action.UNLOAD,
                     pallet=pallet,
                     location=location,
-                    performed_by=request.user,
+                    performed_by=user,
                 )
         except IntegrityError:
             return Response(

@@ -1,13 +1,18 @@
 import os
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connections
+from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
-from rest_framework.test import APITestCase
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework.test import APIClient, APITestCase
+from wms_backend.test_helpers import versioned_access_token
 
 from warehouse.models import (
     DailyOccupancySnapshot,
@@ -47,7 +52,7 @@ class WarehouseOperationsTests(APITestCase):
         self.user = User.objects.create_user(
             username="tech", password="Pass12345!", role="TECHNICIAN"
         )
-        token = RefreshToken.for_user(self.user).access_token
+        token = versioned_access_token(self.user)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         self.payload = {
             "pallet_number": "PAL-001",
@@ -195,7 +200,7 @@ class WarehousePalletDetailTests(APITestCase):
     def test_nested_pallet_details_for_all_authenticated_roles(self):
         for role, user in self.users.items():
             with self.subTest(role=role):
-                token = RefreshToken.for_user(user).access_token
+                token = versioned_access_token(user)
                 self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
                 response = self.client.get("/api/warehouse/")
                 self.assertEqual(response.status_code, 200)
@@ -235,7 +240,7 @@ class DashboardTests(APITestCase):
         self.user = User.objects.create_user(
             username="dashboard_admin", password="Pass12345!", role="ADMIN"
         )
-        token = RefreshToken.for_user(self.user).access_token
+        token = versioned_access_token(self.user)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         today = timezone.localdate()
         for offset in range(6, 0, -1):
@@ -352,3 +357,155 @@ class SeedCommandTests(APITestCase):
         with patch.dict(os.environ, empty_env):
             with self.assertRaises(CommandError):
                 call_command("seed_demo", verbosity=0)
+
+
+class StrictInputValidationTests(APITestCase):
+    def setUp(self):
+        make_locations()
+        self.user = User.objects.create_user(
+            username="strict_tech", password="Pass12345!", role="TECHNICIAN"
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {versioned_access_token(self.user)}"
+        )
+        self.base = {
+            "pallet_number": "PAL-STRICT",
+            "barcode": "BC-STRICT",
+            "product_name": "Strict Product",
+            "quantity": 1,
+            "destination": "B2",
+        }
+
+    def test_malformed_load_payloads_return_400(self):
+        for value in ("²", 10**30, True, [], {}, 2.5, -1, 0, "abc", "X" * 65):
+            with self.subTest(field="quantity", value=value):
+                response = self.client.post(
+                    "/api/pallets/load/", {**self.base, "quantity": value}, format="json"
+                )
+                self.assertEqual(response.status_code, 400)
+
+        for field, value in (
+            ("pallet_number", 123),
+            ("barcode", ["B"]),
+            ("product_name", {"name": "x"}),
+            ("destination", ["B2"]),
+            ("pallet_number", "X" * 65),
+            ("barcode", "X" * 65),
+            ("product_name", "X" * 256),
+            ("destination", "B22"),
+        ):
+            with self.subTest(field=field, value=value):
+                response = self.client.post(
+                    "/api/pallets/load/", {**self.base, field: value}, format="json"
+                )
+                self.assertEqual(response.status_code, 400)
+
+        for payload in ({}, []):
+            with self.subTest(payload=payload):
+                response = self.client.post(
+                    "/api/pallets/load/", payload, format="json"
+                )
+                self.assertEqual(response.status_code, 400)
+
+    def test_malformed_unload_payloads_return_400(self):
+        for payload in (
+            {"location_code": 12},
+            {"location_code": ["B2"]},
+            {"location_code": {}},
+            {"location_code": "B22"},
+            {},
+            [],
+        ):
+            with self.subTest(payload=payload):
+                response = self.client.post(
+                    "/api/pallets/unload/", payload, format="json"
+                )
+                self.assertEqual(response.status_code, 400)
+
+
+class ConcurrencyTests(TransactionTestCase):
+    """Real file-backed SQLite stress tests with parallel API clients."""
+
+    databases = {"default"}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls._db_path = os.path.join(cls._tmpdir.name, "stress.sqlite3")
+        cls._db_override = override_settings(
+            DATABASES={
+                "default": {
+                    "ENGINE": "django.db.backends.sqlite3",
+                    "NAME": cls._db_path,
+                    "OPTIONS": {"timeout": 20, "transaction_mode": "IMMEDIATE"},
+                }
+            }
+        )
+        cls._db_override.enable()
+        call_command("migrate", verbosity=0, database="default")
+
+    @classmethod
+    def tearDownClass(cls):
+        connections.close_all()
+        cls._db_override.disable()
+        super().tearDownClass()
+        cls._tmpdir.cleanup()
+
+    def setUp(self):
+        make_locations()
+        self.user = User.objects.create_user(
+            username="stress_tech", password="Pass12345!", role="TECHNICIAN"
+        )
+        self.token = versioned_access_token(self.user)
+
+    @staticmethod
+    def _payload(number, cell):
+        return {
+            "pallet_number": number,
+            "barcode": f"BC-{number}",
+            "product_name": "Stress Product",
+            "quantity": 1,
+            "destination": cell,
+        }
+
+    def _post_load(self, payload, barrier):
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.token}")
+        barrier.wait(timeout=15)
+        try:
+            response = client.post("/api/pallets/load/", payload, format="json")
+            return response.status_code
+        finally:
+            connections.close_all()
+
+    def test_two_simultaneous_loads_to_same_cell(self):
+        barrier = threading.Barrier(2)
+        payloads = [self._payload(f"RACE-{i}", "B2") for i in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(lambda item: self._post_load(item, barrier), payloads))
+
+        self.assertEqual(sorted(statuses), [201, 409])
+        self.assertNotIn(500, statuses)
+        self.assertEqual(
+            Pallet.objects.filter(is_active=True, location__code="B2").count(), 1
+        )
+        self.assertEqual(StockMovement.objects.filter(action="LOAD").count(), 1)
+
+    def test_twelve_simultaneous_loads_to_distinct_cells(self):
+        cells = ["B2", "B3", "B4", "B5", "C1", "C2", "C3", "C4", "C5", "D1", "D2", "D3"]
+        barrier = threading.Barrier(len(cells))
+        payloads = [self._payload(f"PAR-{i}", cell) for i, cell in enumerate(cells)]
+
+        with ThreadPoolExecutor(max_workers=len(cells)) as pool:
+            statuses = list(pool.map(lambda item: self._post_load(item, barrier), payloads))
+
+        self.assertEqual(statuses, [201] * len(cells))
+        self.assertNotIn(500, statuses)
+        self.assertEqual(Pallet.objects.filter(is_active=True).count(), len(cells))
+        self.assertEqual(StockMovement.objects.filter(action="LOAD").count(), len(cells))
+        for cell in cells:
+            self.assertTrue(
+                Pallet.objects.filter(is_active=True, location__code=cell).exists(),
+                msg=f"{cell} was not persisted",
+            )

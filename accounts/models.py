@@ -15,6 +15,7 @@ class User(AbstractUser):
         choices=Role.choices,
         default=Role.TECHNICIAN,
     )
+    token_version = models.PositiveIntegerField(default=1)
 
     def __str__(self):
         return self.username

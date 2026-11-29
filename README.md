@@ -32,8 +32,8 @@ your shell / hosting dashboard before running management commands.
 | `SQLITE_PATH` | Priority 1. Path to a local SQLite file; parent folders are created automatically. |
 | `DATABASE_URL` | Priority 2. PostgreSQL connection URL (Supabase). Used only when `SQLITE_PATH` is empty. |
 | `DB_SSL_REQUIRE` | `true` by default for PostgreSQL; set `false` only for a deliberately non-TLS database. |
-| `DJANGO_SECRET_KEY` | Required when `DJANGO_DEBUG=false`. A dev-only fallback is used when `DJANGO_DEBUG=true`. |
-| `DJANGO_DEBUG` | `true`/`false`; defaults to `true` when unset (local development). Set `false` in production. |
+| `DJANGO_SECRET_KEY` | Required (at least 32 chars) when `DJANGO_DEBUG=false`; a dev-only fallback is used when `DJANGO_DEBUG=true`. |
+| `DJANGO_DEBUG` | Defaults to `false` (fail-closed). Set `DJANGO_DEBUG=true` locally and in the evaluation harness (already set in `evaluation.json`). |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated hosts; defaults to `127.0.0.1,localhost`. |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins. Whitespace and trailing `/` are stripped; malformed entries are ignored. |
 | `EVAL_ADMIN_USERNAME` / `EVAL_ADMIN_PASSWORD` | Required by `seed_demo`. |
@@ -42,11 +42,14 @@ your shell / hosting dashboard before running management commands.
 
 ### SQLite vs. Supabase PostgreSQL
 
-- **SQLite (local / evaluation):** set `SQLITE_PATH=./tmp_eval/eval.sqlite3` (or
-  `./db.sqlite3`). A single timeout option (`OPTIONS={"timeout": 20}`) reduces
-  "database is locked" errors. Transactions plus database constraints enforce
-  one active pallet per cell; `select_for_update()` is a no-op on SQLite, so the
-  code also catches `IntegrityError` and returns `409 Conflict`.
+- **SQLite (local / evaluation):** set `DJANGO_DEBUG=true` and
+  `SQLITE_PATH=./tmp_eval/eval.sqlite3` (or `./db.sqlite3`). SQLite uses
+  `OPTIONS={"timeout": 20, "transaction_mode": "IMMEDIATE"}` plus per-connection
+  `WAL`, `synchronous=NORMAL` and `busy_timeout=20000` pragmas, so writers take
+  the lock up front. Transactions plus database constraints enforce one active
+  pallet per cell; `select_for_update()` is a no-op on SQLite, so the code also
+  catches `IntegrityError` (409) and retries lock errors, returning 503 if the
+  warehouse stays busy.
 - **Supabase PostgreSQL (hosted):** leave `SQLITE_PATH` unset and set
   `DATABASE_URL=postgresql://USER:PASSWORD@HOST:6543/postgres`. The URL is parsed
   with `dj_database_url`, `sslmode=require` is enforced, connection pooling is
@@ -82,7 +85,7 @@ All `/api/...` routes except login and refresh require
 
 | Method & path | Access | Result |
 | --- | --- | --- |
-| `GET /health/` | public | `{"status": "ok"}` |
+| `GET /health/` | public | `{"status": "ok", "database": "ok"}` (503 if DB check fails) |
 | `POST /api/auth/login/` | public | access/refresh tokens + user |
 | `POST /api/auth/refresh/` | public | new access token |
 | `GET /api/auth/me/` | any auth | current DB user |
@@ -95,8 +98,13 @@ All `/api/...` routes except login and refresh require
 | `PATCH|DELETE /api/users/{id}/` | admin | update role/password/active, or soft-revoke |
 
 Roles are read from the database user on every request, so deactivating a user
-immediately invalidates their existing token. Admins cannot deactivate, demote,
-or delete their own account.
+immediately invalidates their existing token. Tokens also carry a `token_version`
+claim that is bumped on password reset, invalidating older access and refresh
+tokens. Admins cannot deactivate, demote, or delete their own account.
+
+All JSON inputs go through strict DRF serializers: non-string values for text
+fields, non-integer/unicode-digit quantities, over-length strings and blank
+values all return 400 rather than 500.
 
 ## Project layout
 

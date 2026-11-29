@@ -2,45 +2,39 @@ from django.contrib.auth import authenticate, get_user_model
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.serializers import TokenRefreshSerializer
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from .permissions import IsAdminRole
 from .serializers import (
+    LoginSerializer,
     MeSerializer,
     UserCreateSerializer,
     UserReadSerializer,
     UserUpdateSerializer,
     user_payload,
 )
+from .tokens import VersionedTokenRefreshSerializer, VersionedTokenObtainPairSerializer
 
 User = get_user_model()
 
 
 class LoginView(APIView):
-    """Public: exchange username/password for a JWT access/refresh pair."""
+    """Public: exchange username/password for a versioned JWT pair."""
 
     permission_classes = ()
     authentication_classes = ()
 
     def post(self, request):
-        username = str(request.data.get("username") or "").strip()
-        password = request.data.get("password")
+        serializer = LoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
 
-        if not username or not isinstance(password, str) or not password:
-            return Response(
-                {"detail": "Username and password are required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        user = authenticate(request, username=username, password=password)
+        user = authenticate(request, **serializer.validated_data)
         if user is None or not user.is_active:
             return Response(
                 {"detail": "No active account found with the given credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        refresh = RefreshToken.for_user(user)
+        refresh = VersionedTokenObtainPairSerializer.get_token(user)
         return Response(
             {
                 "access": str(refresh.access_token),
@@ -57,9 +51,12 @@ class RefreshView(APIView):
     permission_classes = ()
 
     def post(self, request):
-        serializer = TokenRefreshSerializer(data=request.data)
+        serializer = VersionedTokenRefreshSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        return Response({"access": serializer.validated_data["access"]}, status=status.HTTP_200_OK)
+        return Response(
+            {"access": serializer.validated_data["access"]},
+            status=status.HTTP_200_OK,
+        )
 
 
 class MeView(APIView):
@@ -101,22 +98,23 @@ class UserDetailView(APIView):
         if user is None:
             return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        # Per spec: an admin cannot deactivate or demote their own account.
+        serializer = UserUpdateSerializer(user, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+
+        # Guards run on validated data so string/int spellings of false cannot slip through.
         if user.pk == request.user.pk:
-            new_role = request.data.get("role")
-            if new_role is not None and new_role != user.role:
-                return Response(
-                    {"detail": "You cannot demote your own account."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if "is_active" in request.data and not request.data.get("is_active"):
+            updates = serializer.validated_data
+            if "is_active" in updates and not updates["is_active"]:
                 return Response(
                     {"detail": "You cannot deactivate your own account."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            if "role" in updates and updates["role"] != user.role:
+                return Response(
+                    {"detail": "You cannot demote your own account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        serializer = UserUpdateSerializer(user, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(user_payload(user), status=status.HTTP_200_OK)
 

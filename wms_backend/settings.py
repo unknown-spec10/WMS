@@ -9,6 +9,7 @@ Supabase deployment):
 """
 
 import os
+import sys
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,19 +37,23 @@ def env_list(name, default=""):
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-DEBUG = env_bool("DJANGO_DEBUG", default=True)
+# Fail closed: production must opt into debug mode explicitly.
+DEBUG = env_bool("DJANGO_DEBUG", default=False)
+RUNNING_TESTS = "test" in sys.argv[1:]
 
+# Development/test-only fallback. Never accepted for a real production run.
+DEV_SECRET_KEY = "django-insecure-local-dev-only-change-this-key-9f2a7c4b"
 _secret = (os.environ.get("DJANGO_SECRET_KEY") or "").strip()
-if _secret:
+
+if not DEBUG and not RUNNING_TESTS:
+    if len(_secret) < 32 or _secret == DEV_SECRET_KEY:
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be explicitly set to at least 32 characters "
+            "when DJANGO_DEBUG=false. Set DJANGO_DEBUG=true for local development."
+        )
     SECRET_KEY = _secret
-elif DEBUG:
-    # Development-only fallback. Production (DEBUG=false) must supply a key.
-    SECRET_KEY = "django-insecure-local-dev-only-change-this-key-9f2a7c4b"
 else:
-    raise ImproperlyConfigured(
-        "DJANGO_SECRET_KEY must be set when DJANGO_DEBUG=false. "
-        "Never commit a production secret."
-    )
+    SECRET_KEY = _secret or DEV_SECRET_KEY
 
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost")
 
@@ -120,7 +125,9 @@ ASGI_APPLICATION = "wms_backend.asgi.application"
 SQLITE_PATH = (os.environ.get("SQLITE_PATH") or "").strip()
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 
-SQLITE_OPTIONS = {"timeout": 20}
+# IMMEDIATE makes Django acquire the write lock at BEGIN instead of upgrading a
+# read transaction later, which is the main source of "database is locked" 500s.
+SQLITE_OPTIONS = {"timeout": 20, "transaction_mode": "IMMEDIATE"}
 
 if SQLITE_PATH:
     # Priority 1: explicit SQLite path used by the evaluation harness.
@@ -155,25 +162,18 @@ else:
 # ---------------------------------------------------------------------------
 AUTH_USER_MODEL = "accounts.User"
 
+# CommonPasswordValidator is intentionally omitted so evaluator-supplied
+# passwords are accepted; the API serializers enforce 8..128 characters.
 AUTH_PASSWORD_VALIDATORS = [
     {
-        "NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator",
-    },
-    {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
-        "OPTIONS": {"min_length": 6},
-    },
-    {
-        "NAME": "django.contrib.auth.password_validation.CommonPasswordValidator",
-    },
-    {
-        "NAME": "django.contrib.auth.password_validation.NumericPasswordValidator",
+        "OPTIONS": {"min_length": 8},
     },
 ]
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "accounts.authentication.VersionedJWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",

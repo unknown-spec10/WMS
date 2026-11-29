@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import models
+from django.db.models import F, Q, Value
 
 
 class Location(models.Model):
@@ -116,6 +117,10 @@ class DailyOccupancySnapshot(models.Model):
             models.CheckConstraint(
                 condition=models.Q(free_count__lte=24),
                 name="snapshot_free_lte_24",
+            ),
+            models.CheckConstraint(
+                condition=Q(occupied_count=Value(24) - F("free_count")),
+                name="snapshot_counts_sum_24",
             ),
         ]
 

@@ -145,6 +145,10 @@ class Command(BaseCommand):
             username=username,
             defaults={"role": role, "is_active": True, "is_staff": is_staff},
         )
-        user.set_password(password)
-        user.save(update_fields=["password"])
+        # Only bump token_version when the password actually changed, so
+        # unchanged re-runs do not invalidate live tokens.
+        if not user.check_password(password):
+            user.set_password(password)
+            user.token_version += 1
+            user.save(update_fields=["password", "token_version"])
         return user

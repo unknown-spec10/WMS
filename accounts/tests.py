@@ -1,10 +1,17 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 from django.contrib.auth import get_user_model
+from django.test import SimpleTestCase
 from rest_framework.test import APITestCase
-from rest_framework_simplejwt.tokens import RefreshToken
+from wms_backend.test_helpers import versioned_access_token, versioned_refresh_token
 
 from warehouse.models import Location, Pallet, StockMovement
 
 User = get_user_model()
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 def make_locations():
@@ -26,13 +33,13 @@ class AuthTests(APITestCase):
         )
 
     def authenticate(self, user):
-        token = RefreshToken.for_user(user).access_token
+        token = versioned_access_token(user)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def test_health_is_public(self):
         response = self.client.get("/health/")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertEqual(response.json(), {"status": "ok", "database": "ok"})
 
     def test_login_returns_tokens_and_user(self):
         response = self.client.post(
@@ -113,7 +120,7 @@ class RBACTests(APITestCase):
         }
 
     def authenticate(self, user):
-        token = RefreshToken.for_user(user).access_token
+        token = versioned_access_token(user)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def test_technician_matrix(self):
@@ -159,7 +166,7 @@ class UserManagementTests(APITestCase):
         self.admin = User.objects.create_user(
             username="boss", password="AdminPass123!", role="ADMIN", is_staff=True
         )
-        token = RefreshToken.for_user(self.admin).access_token
+        token = versioned_access_token(self.admin)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def test_create_update_password_and_revoke(self):
@@ -200,7 +207,7 @@ class UserManagementTests(APITestCase):
             200,
         )
 
-        token = RefreshToken.for_user(self.admin).access_token
+        token = versioned_access_token(self.admin)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         revoked = self.client.delete(f"/api/users/{user_id}/")
         self.assertEqual(revoked.status_code, 200)
@@ -245,3 +252,100 @@ class UserManagementTests(APITestCase):
         self.admin.refresh_from_db()
         self.assertEqual(self.admin.role, "ADMIN")
         self.assertTrue(self.admin.is_active)
+
+    def test_self_deactivation_string_variants_are_rejected(self):
+        url = f"/api/users/{self.admin.id}/"
+        for payload in (
+            {"is_active": "false"},
+            {"is_active": False},
+            {"is_active": 0},
+            {"role": "TECHNICIAN"},
+        ):
+            with self.subTest(payload=payload):
+                response = self.client.patch(url, payload, format="json")
+                self.assertEqual(response.status_code, 400)
+                self.admin.refresh_from_db()
+                self.assertTrue(self.admin.is_active)
+                self.assertEqual(self.admin.role, "ADMIN")
+
+    def test_password_reset_revokes_existing_access_and_refresh_tokens(self):
+        target = User.objects.create_user(
+            username="reset_me", password="OldPass123!", role="TECHNICIAN"
+        )
+        old_access = versioned_access_token(target)
+        old_refresh = versioned_refresh_token(target)
+
+        response = self.client.patch(
+            f"/api/users/{target.id}/", {"password": "NewPass12345!"}, format="json"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertGreater(User.objects.get(pk=target.pk).token_version, 1)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {old_access}")
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+        self.client.credentials()
+        refresh_response = self.client.post(
+            "/api/auth/refresh/", {"refresh": old_refresh}, format="json"
+        )
+        self.assertEqual(refresh_response.status_code, 401)
+
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "reset_me", "password": "NewPass12345!"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, 200)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {login.json()['access']}"
+        )
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 200)
+
+
+class StrictInputTests(APITestCase):
+    def test_login_rejects_non_string_credentials(self):
+        for data in (
+            {"username": 123, "password": "Pass12345!"},
+            {"username": "someone", "password": ["Pass12345!"]},
+            {"username": "someone", "password": True},
+            {},
+            [],
+        ):
+            with self.subTest(data=data):
+                response = self.client.post("/api/auth/login/", data, format="json")
+                self.assertEqual(response.status_code, 400)
+
+    def test_user_create_rejects_bad_payloads(self):
+        admin = User.objects.create_user(
+            username="strict_admin", password="AdminPass123!", role="ADMIN"
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {versioned_access_token(admin)}"
+        )
+        for data in (
+            {"username": "new_one", "password": "short", "role": "AUDITOR"},
+            {"username": "new_two", "password": True, "role": "AUDITOR"},
+            {"username": ["new_three"], "password": "Pass12345!", "role": "AUDITOR"},
+            {"username": "u" * 151, "password": "Pass12345!", "role": "AUDITOR"},
+            {"username": "new_four", "password": "Pass12345!", "role": "NOPE"},
+            {},
+        ):
+            with self.subTest(data=data):
+                response = self.client.post("/api/users/", data, format="json")
+                self.assertEqual(response.status_code, 400)
+
+
+class ProductionConfigTests(SimpleTestCase):
+    def test_production_without_secret_key_fails_closed(self):
+        env = os.environ.copy()
+        env.pop("DJANGO_SECRET_KEY", None)
+        env["DJANGO_DEBUG"] = "false"
+        result = subprocess.run(
+            [sys.executable, "manage.py", "check"],
+            cwd=BASE_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ImproperlyConfigured", result.stdout + result.stderr)
