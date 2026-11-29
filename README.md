@@ -86,7 +86,7 @@ All `/api/...` routes except login and refresh require
 | `POST /api/auth/login/` | public | access/refresh tokens + user |
 | `POST /api/auth/refresh/` | public | new access token |
 | `GET /api/auth/me/` | any auth | current DB user |
-| `GET /api/warehouse/` | any auth | summary + 25 cells with `status` |
+| `GET /api/warehouse/` | any auth | summary + 25 cells with `status` and nested `pallet` (null unless occupied) |
 | `POST /api/pallets/load/` | technician/admin | load pallet into a free storage cell |
 | `POST /api/pallets/unload/` | technician/admin | unload a cell |
 | `GET /api/shuttle/` | any auth | shuttle status |

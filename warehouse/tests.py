@@ -173,6 +173,61 @@ class WarehouseOperationsTests(APITestCase):
         self.assertEqual(response.status_code, 409)
 
 
+class WarehousePalletDetailTests(APITestCase):
+    def setUp(self):
+        make_locations()
+        self.pallet = Pallet.objects.create(
+            pallet_number="PAL-DETAIL",
+            barcode="BC-DETAIL",
+            product_name="Detail Product",
+            quantity=7,
+            location=Location.objects.get(code="B2"),
+        )
+        self.users = {
+            role: User.objects.create_user(
+                username=f"user_{role.lower()}",
+                password="Pass12345!",
+                role=role,
+            )
+            for role in ("TECHNICIAN", "AUDITOR", "ADMIN")
+        }
+
+    def test_nested_pallet_details_for_all_authenticated_roles(self):
+        for role, user in self.users.items():
+            with self.subTest(role=role):
+                token = RefreshToken.for_user(user).access_token
+                self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+                response = self.client.get("/api/warehouse/")
+                self.assertEqual(response.status_code, 200)
+
+                cells = {item["code"]: item for item in response.json()["locations"]}
+                self.assertEqual(cells["B2"]["status"], "OCCUPIED")
+                pallet = cells["B2"]["pallet"]
+                self.assertIsNotNone(pallet)
+                self.assertEqual(
+                    set(pallet),
+                    {
+                        "id",
+                        "pallet_number",
+                        "barcode",
+                        "product_name",
+                        "quantity",
+                        "loaded_at",
+                    },
+                )
+                self.assertEqual(pallet["id"], self.pallet.id)
+                self.assertEqual(pallet["pallet_number"], "PAL-DETAIL")
+                self.assertEqual(pallet["barcode"], "BC-DETAIL")
+                self.assertEqual(pallet["product_name"], "Detail Product")
+                self.assertEqual(pallet["quantity"], 7)
+                self.assertIsNotNone(pallet["loaded_at"])
+
+                self.assertEqual(cells["A1"]["status"], "TRANSFER")
+                self.assertIsNone(cells["A1"]["pallet"])
+                self.assertEqual(cells["B3"]["status"], "FREE")
+                self.assertIsNone(cells["B3"]["pallet"])
+
+
 class DashboardTests(APITestCase):
     def setUp(self):
         make_locations()

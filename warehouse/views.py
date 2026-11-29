@@ -44,18 +44,32 @@ def occupancy_counts():
     return occupied, TOTAL_STORAGE - occupied
 
 
+def pallet_payload(pallet):
+    """Nested pallet summary for an occupied cell (no location_code)."""
+    return {
+        "id": pallet.id,
+        "pallet_number": pallet.pallet_number,
+        "barcode": pallet.barcode,
+        "product_name": pallet.product_name,
+        "quantity": pallet.quantity,
+        "loaded_at": pallet.loaded_at,
+    }
+
+
 def location_payload(location):
-    has_pallet = hasattr(location, "active_pallet")
+    pallet = getattr(location, "active_pallet", None)
     if location.location_type == "TRANSFER":
         state = "TRANSFER"
+        pallet = None
     else:
-        state = "OCCUPIED" if has_pallet else "FREE"
+        state = "OCCUPIED" if pallet is not None else "FREE"
     return {
         "code": location.code,
         "col": location.col,
         "row": location.row,
         "location_type": location.location_type,
         "status": state,
+        "pallet": pallet_payload(pallet) if pallet is not None else None,
     }
 
 
@@ -111,7 +125,9 @@ class WarehouseSummaryView(APIView):
 
     def get(self, request):
         occupied, free = occupancy_counts()
-        locations = Location.objects.prefetch_related("active_pallet").all()
+        # Reverse OneToOne is joinable, so a single query fetches pallet details
+        # for all 25 cells instead of one query per occupied cell.
+        locations = Location.objects.select_related("active_pallet").all()
         return Response(
             {
                 "summary": {
