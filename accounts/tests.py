@@ -3,8 +3,10 @@ import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError
 from django.test import SimpleTestCase
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
@@ -62,6 +64,37 @@ class AuthTests(APITestCase):
                 "is_active": True,
             },
         )
+
+    def test_login_is_case_sensitive(self):
+        User.objects.create_user(
+            username="strasse", password="StrongPass123!", role="TECHNICIAN"
+        )
+        wrong_case = self.client.post(
+            "/api/auth/login/",
+            {"username": "Straße", "password": "StrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(wrong_case.status_code, 401)
+
+        response = self.client.post(
+            "/api/auth/login/",
+            {"username": "strasse", "password": "StrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["user"]["username"], "strasse")
+
+    def test_login_accepts_full_length_unicode_username(self):
+        username = "ß" * 150
+        User.objects.create_user(
+            username=username, password="StrongPass123!", role="TECHNICIAN"
+        )
+        response = self.client.post(
+            "/api/auth/login/",
+            {"username": username, "password": "StrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
 
     def test_login_with_invalid_credentials_returns_401(self):
         response = self.client.post(
@@ -171,6 +204,35 @@ class UserManagementTests(APITestCase):
         token = versioned_access_token(self.admin)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
+    def test_create_preserves_case_and_allows_case_variant_usernames(self):
+        payload = {
+            "username": "Straße",
+            "password": "InitialPass123!",
+            "role": "AUDITOR",
+        }
+        created = self.client.post("/api/users/", payload, format="json")
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["username"], "Straße")
+        self.assertEqual(User.objects.get(pk=created.json()["id"]).username, "Straße")
+
+        variant = self.client.post(
+            "/api/users/", {**payload, "username": "STRASSE"}, format="json"
+        )
+        self.assertEqual(variant.status_code, 201)
+        self.assertEqual(variant.json()["username"], "STRASSE")
+
+    def test_create_accepts_full_length_unicode_username(self):
+        response = self.client.post(
+            "/api/users/",
+            {
+                "username": "ß" * 150,
+                "password": "InitialPass123!",
+                "role": "AUDITOR",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+
     def test_create_update_password_and_revoke(self):
         created = self.client.post(
             "/api/users/",
@@ -270,6 +332,48 @@ class UserManagementTests(APITestCase):
                 self.assertTrue(self.admin.is_active)
                 self.assertEqual(self.admin.role, "ADMIN")
 
+    def test_active_status_transitions_bump_version_and_keep_old_tokens_invalid(self):
+        target = User.objects.create_user(
+            username="toggle_me", password="***", role="TECHNICIAN"
+        )
+        old_access = versioned_access_token(target)
+        old_refresh = versioned_refresh_token(target)
+        initial_version = target.token_version
+        url = f"/api/users/{target.pk}/"
+
+        for expected_version, active in (
+            (initial_version + 1, False),
+            (initial_version + 2, True),
+        ):
+            response = self.client.patch(url, {"is_active": active}, format="json")
+            self.assertEqual(response.status_code, 200)
+            target.refresh_from_db()
+            self.assertEqual(target.token_version, expected_version)
+            self.assertEqual(target.is_active, active)
+
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {old_access}")
+            self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+            self.client.credentials()
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/refresh/", {"refresh": old_refresh}, format="json"
+                ).status_code,
+                401,
+            )
+            self.client.credentials(
+                HTTP_AUTHORIZATION=f"Bearer {versioned_access_token(self.admin)}"
+            )
+
+        self.client.credentials()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login/",
+                {"username": "toggle_me", "password": "***"},
+                format="json",
+            ).status_code,
+            200,
+        )
+
     def test_password_reset_revokes_existing_access_and_refresh_tokens(self):
         target = User.objects.create_user(
             username="reset_me", password="OldPass123!", role="TECHNICIAN"
@@ -337,6 +441,59 @@ class StrictInputTests(APITestCase):
                 self.assertEqual(response.status_code, 400)
 
 
+class DeepJSONInputTests(APITestCase):
+    def setUp(self):
+        self.client.raise_request_exception = False
+        self.user = User.objects.create_user(
+            username="deep_json_user", password="***", role="TECHNICIAN"
+        )
+
+    @staticmethod
+    def nested_body(field, value, depth=10_000):
+        return (
+            b'{"'
+            + field.encode()
+            + b'":'
+            + b"[" * depth
+            + value.encode()
+            + b"]" * depth
+            + b"}"
+        )
+
+    def test_public_endpoints_reject_deeply_nested_json_with_400(self):
+        for path, field in (
+            ("/api/auth/login/", "username"),
+            ("/api/auth/refresh/", "refresh"),
+        ):
+            with self.subTest(path=path):
+                response = self.client.post(
+                    path,
+                    data=self.nested_body(field, "0"),
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 400)
+
+    def test_authenticated_endpoint_rejects_deeply_nested_json_with_400(self):
+        make_locations()
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {versioned_access_token(self.user)}"
+        )
+        body = (
+            b'{"pallet_number":"PAL-DEEP","barcode":"BC-DEEP",'
+            b'"product_name":"Deep Product","quantity":'
+            + b"[" * 10_000
+            + b"1"
+            + b"]" * 10_000
+            + b',"destination":"B2"}'
+        )
+        response = self.client.post(
+            "/api/pallets/load/",
+            data=body,
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+
+
 class ProductionConfigTests(SimpleTestCase):
     def test_production_without_secret_key_fails_closed(self):
         env = os.environ.copy()
@@ -379,3 +536,80 @@ class RefreshHardeningTests(APITestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertIn("access", response.json())
+
+    def test_refresh_length_is_bounded(self):
+        for length, expected_status in ((4096, 401), (4097, 400)):
+            with self.subTest(length=length):
+                response = self.client.post(
+                    "/api/auth/refresh/", {"refresh": "x" * length}, format="json"
+                )
+                self.assertEqual(response.status_code, expected_status)
+
+    def test_refresh_for_missing_user_returns_401(self):
+        refresh = versioned_refresh_token(self.user)
+        self.user.delete()
+
+        response = self.client.post(
+            "/api/auth/refresh/", {"refresh": refresh}, format="json"
+        )
+        self.assertEqual(response.status_code, 401)
+
+
+class UserCreationRaceTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="race_admin", password="***", role="ADMIN"
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {versioned_access_token(self.admin)}"
+        )
+        self.client.raise_request_exception = False
+
+    def test_database_allows_case_variant_usernames(self):
+        User.objects.create_user(
+            username="CaseUser", password="***", role="AUDITOR"
+        )
+        User.objects.create_user(
+            username="caseuser", password="***", role="AUDITOR"
+        )
+        self.assertEqual(User.objects.filter(username__in=["CaseUser", "caseuser"]).count(), 2)
+
+    def test_unrelated_integrity_error_during_create_propagates(self):
+        self.client.raise_request_exception = True
+        payload = {
+            "username": "integrity_victim",
+            "password": "InitialPass123!",
+            "role": "AUDITOR",
+        }
+        with patch.object(
+            User.objects,
+            "create_user",
+            side_effect=IntegrityError("CHECK constraint failed: accounts_user.role"),
+        ):
+            with self.assertRaisesRegex(IntegrityError, "CHECK constraint failed"):
+                self.client.post("/api/users/", payload, format="json")
+
+    def test_integrity_error_during_create_returns_400(self):
+        payload = {
+            "username": "race_user",
+            "password": "InitialPass123!",
+            "role": "AUDITOR",
+        }
+        original_create_user = User.objects.create_user
+
+        def create_then_duplicate(**kwargs):
+            original_create_user(**kwargs)
+            return original_create_user(**kwargs)
+
+        with patch.object(
+            User.objects,
+            "create_user",
+            side_effect=create_then_duplicate,
+        ):
+            response = self.client.post("/api/users/", payload, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"username": ["A user with that username already exists."]},
+        )

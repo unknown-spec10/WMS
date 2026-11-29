@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import F, Q, Value
 
@@ -54,6 +55,25 @@ class Pallet(models.Model):
                 name="pallet_quantity_gte_1",
             ),
         ]
+
+    def clean(self):
+        super().clean()
+        if self.is_active:
+            if (
+                self.location_id is None
+                or self.location.location_type != Location.LocationType.STORAGE
+            ):
+                raise ValidationError(
+                    {"location": "Active pallets require a storage location."}
+                )
+        elif self.location_id is not None:
+            raise ValidationError(
+                {"location": "Inactive pallets cannot have a location."}
+            )
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.pallet_number

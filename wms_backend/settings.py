@@ -179,6 +179,11 @@ REST_FRAMEWORK = {
         "rest_framework.permissions.IsAuthenticated",
     ),
     "DEFAULT_FILTER_BACKENDS": (),
+    "DEFAULT_PARSER_CLASSES": (
+        "wms_backend.parsers.RecursionSafeJSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ),
     "UNAUTHENTICATED_USER": None,
 }
 

@@ -1,4 +1,10 @@
+"""Account serializers and strict user input handling."""
+
+import time
+
 from django.contrib.auth import get_user_model
+from django.db import OperationalError
+from django.db.models import F
 from rest_framework import serializers
 
 from wms_backend.fields import StrictCharField
@@ -49,7 +55,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
         fields = ("username", "password", "role")
 
     def validate_username(self, value):
-        if User.objects.filter(username__iexact=value).exists():
+        if User.objects.filter(username=value).exists():
             raise serializers.ValidationError("A user with that username already exists.")
         return value
 
@@ -70,11 +76,27 @@ class UserUpdateSerializer(serializers.Serializer):
 
     def update(self, instance, validated_data):
         password = validated_data.pop("password", None)
-        for field, value in validated_data.items():
-            setattr(instance, field, value)
+        updates = dict(validated_data)
+        version_bumps = 0
         if password is not None:
             instance.set_password(password)
-            # All previously issued tokens carry the old version and now fail.
-            instance.token_version += 1
-        instance.save()
+            updates["password"] = instance.password
+            version_bumps += 1
+        if "is_active" in updates and updates["is_active"] != instance.is_active:
+            version_bumps += 1
+        if version_bumps:
+            # One SQL statement increments the current DB value atomically,
+            # so concurrent resets cannot overwrite each other's version bump.
+            updates["token_version"] = F("token_version") + version_bumps
+        if updates:
+            for attempt in range(6):
+                try:
+                    User.objects.filter(pk=instance.pk).update(**updates)
+                    break
+                except OperationalError as exc:
+                    message = str(exc).lower()
+                    if ("locked" not in message and "busy" not in message) or attempt == 5:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+            instance.refresh_from_db()
         return instance

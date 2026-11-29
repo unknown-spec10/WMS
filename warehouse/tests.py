@@ -6,13 +6,14 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connections
+from django.db import connection, connections
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
-from wms_backend.test_helpers import versioned_access_token
+from wms_backend.test_helpers import versioned_access_token, versioned_refresh_token
 
 from warehouse.models import (
     DailyOccupancySnapshot,
@@ -21,6 +22,7 @@ from warehouse.models import (
     Shuttle,
     StockMovement,
 )
+from warehouse.views import build_history
 
 User = get_user_model()
 
@@ -44,6 +46,66 @@ def make_locations():
                 row=row,
                 location_type="TRANSFER" if code == "A1" else "STORAGE",
             )
+
+
+class PalletModelValidationTests(APITestCase):
+    def setUp(self):
+        make_locations()
+
+    @staticmethod
+    def pallet(**overrides):
+        data = {
+            "pallet_number": "PAL-MODEL",
+            "barcode": "BC-MODEL",
+            "product_name": "Model Product",
+            "quantity": 1,
+        }
+        data.update(overrides)
+        return Pallet(**data)
+
+    def test_active_pallet_requires_storage_location(self):
+        for location in (None, Location.objects.get(code="A1")):
+            with self.subTest(location=location):
+                pallet = self.pallet(location=location, is_active=True)
+                with self.assertRaises(ValidationError) as raised:
+                    pallet.full_clean()
+                self.assertIn("location", raised.exception.message_dict)
+
+    def test_inactive_pallet_requires_null_location(self):
+        pallet = self.pallet(
+            location=Location.objects.get(code="B2"), is_active=False
+        )
+        with self.assertRaises(ValidationError) as raised:
+            pallet.full_clean()
+        self.assertIn("location", raised.exception.message_dict)
+
+    def test_valid_active_and_inactive_states_pass_model_validation(self):
+        self.pallet(
+            pallet_number="PAL-ACTIVE",
+            location=Location.objects.get(code="B2"),
+            is_active=True,
+        ).full_clean()
+        self.pallet(
+            pallet_number="PAL-INACTIVE", location=None, is_active=False
+        ).full_clean()
+
+    def test_save_enforces_location_invariants(self):
+        invalid_pallets = (
+            self.pallet(pallet_number="PAL-NO-LOCATION", location=None),
+            self.pallet(
+                pallet_number="PAL-TRANSFER",
+                location=Location.objects.get(code="A1"),
+            ),
+            self.pallet(
+                pallet_number="PAL-INACTIVE-LOCATION",
+                location=Location.objects.get(code="B2"),
+                is_active=False,
+            ),
+        )
+        for pallet in invalid_pallets:
+            with self.subTest(pallet_number=pallet.pallet_number):
+                with self.assertRaises(ValidationError):
+                    pallet.save()
 
 
 class WarehouseOperationsTests(APITestCase):
@@ -248,6 +310,44 @@ class DashboardTests(APITestCase):
                 date=today - timedelta(days=offset), occupied_count=9, free_count=15
             )
 
+    def test_dashboard_uses_repeatable_read_on_postgresql(self):
+        isolation_sql = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        statements = []
+        original_cursor = connection.cursor
+
+        class RecordingCursor:
+            def __init__(self):
+                self.cursor = original_cursor()
+
+            def __enter__(self):
+                self.cursor.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return self.cursor.__exit__(exc_type, exc_value, traceback)
+
+            def execute(self, sql, params=None):
+                if sql == isolation_sql:
+                    statements.append(sql)
+                    return None
+                return self.cursor.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self.cursor, name)
+
+        with (
+            patch.object(connection, "vendor", "postgresql"),
+            patch.object(
+                connection,
+                "cursor",
+                side_effect=lambda: RecordingCursor(),
+            ),
+        ):
+            response = self.client.get("/api/dashboard/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(isolation_sql, statements)
+
     def test_history_has_seven_chronological_days_balanced_to_24(self):
         response = self.client.get("/api/dashboard/")
         self.assertEqual(response.status_code, 200)
@@ -287,6 +387,41 @@ class DashboardTests(APITestCase):
         after_unload = self.client.get("/api/dashboard/").json()
         self.assertEqual(after_unload["current"]["occupied"], 0)
         self.assertEqual(after_unload["history"][-1]["occupied"], 0)
+
+    def test_history_uses_supplied_occupied_count(self):
+        history = build_history(timezone.localdate(), occupied=5)
+
+        self.assertEqual(history[-1]["occupied"], 5)
+        self.assertEqual(history[-1]["free"], 19)
+        self.assertTrue(history[-1]["is_live"])
+
+    def test_live_counts_use_materialized_state(self):
+        Pallet.objects.create(
+            pallet_number="PAL-CONSISTENT",
+            barcode="BC-CONSISTENT",
+            product_name="Consistent Product",
+            quantity=1,
+            location=Location.objects.get(code="B2"),
+        )
+
+        with patch(
+            "warehouse.views.occupancy_counts", return_value=(0, 24)
+        ) as separate_count:
+            dashboard = self.client.get("/api/dashboard/").json()
+            warehouse = self.client.get("/api/warehouse/").json()
+
+        self.assertEqual(dashboard["current"]["occupied"], 1)
+        self.assertEqual(dashboard["current"]["free"], 23)
+        self.assertEqual(len(dashboard["active_pallets"]), 1)
+        self.assertEqual(dashboard["history"][-1]["occupied"], 1)
+        self.assertEqual(dashboard["history"][-1]["free"], 23)
+        self.assertEqual(warehouse["summary"]["occupied"], 1)
+        self.assertEqual(warehouse["summary"]["free"], 23)
+        occupied_cells = [
+            item for item in warehouse["locations"] if item["status"] == "OCCUPIED"
+        ]
+        self.assertEqual(len(occupied_cells), 1)
+        separate_count.assert_not_called()
 
     def test_missing_snapshot_still_returns_seven_days(self):
         DailyOccupancySnapshot.objects.all().delete()
@@ -355,6 +490,98 @@ class SeedCommandTests(APITestCase):
         self.assertTrue(Pallet.objects.filter(pk=extra_pallet.pk).exists())
         self.assertEqual(User.objects.count(), 4)
         self.assertEqual(Pallet.objects.filter(is_active=True).count(), 7)
+
+    def test_seed_accepts_full_length_unicode_username(self):
+        env = dict(SEED_ENV, EVAL_ADMIN_USERNAME="ß" * 150)
+        with patch.dict(os.environ, env):
+            call_command("seed_demo", verbosity=0)
+        self.assertTrue(User.objects.filter(username="ß" * 150).exists())
+
+    def test_seed_preserves_case_sensitive_demo_usernames(self):
+        with patch.dict(os.environ, SEED_ENV):
+            call_command("seed_demo", verbosity=0)
+        uppercase_env = {
+            name: value.upper() if name.endswith("USERNAME") else value
+            for name, value in SEED_ENV.items()
+        }
+        with patch.dict(os.environ, uppercase_env):
+            call_command("seed_demo", verbosity=0)
+
+        self.assertEqual(User.objects.count(), 6)
+        self.assertEqual(
+            set(User.objects.values_list("username", flat=True)),
+            {
+                "seed_admin", "seed_auditor", "seed_tech",
+                "SEED_ADMIN", "SEED_AUDITOR", "SEED_TECH",
+            },
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login/",
+                {
+                    "username": uppercase_env["EVAL_ADMIN_USERNAME"],
+                    "password": uppercase_env["EVAL_ADMIN_PASSWORD"],
+                },
+                format="json",
+            ).status_code,
+            200,
+        )
+
+    def test_seed_role_reset_bumps_version_and_revokes_old_tokens(self):
+        with patch.dict(os.environ, SEED_ENV):
+            call_command("seed_demo", verbosity=0)
+        target = User.objects.get(username="seed_auditor")
+        target.role = "TECHNICIAN"
+        target.save(update_fields=["role"])
+        old_access = versioned_access_token(target)
+        old_refresh = versioned_refresh_token(target)
+        initial_version = target.token_version
+
+        with patch.dict(os.environ, SEED_ENV):
+            call_command("seed_demo", verbosity=0)
+        target.refresh_from_db()
+        self.assertEqual(target.role, "AUDITOR")
+        self.assertEqual(target.token_version, initial_version + 1)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {old_access}")
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+        self.client.credentials()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/refresh/", {"refresh": old_refresh}, format="json"
+            ).status_code,
+            401,
+        )
+
+    def test_seed_reactivation_does_not_revive_pre_deactivation_tokens(self):
+        with patch.dict(os.environ, SEED_ENV):
+            call_command("seed_demo", verbosity=0)
+        target = User.objects.get(username="seed_tech")
+        old_access = versioned_access_token(target)
+        old_refresh = versioned_refresh_token(target)
+        initial_version = target.token_version
+        admin = User.objects.create_user(
+            username="seed_revoke_admin", password="***", role="ADMIN"
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {versioned_access_token(admin)}"
+        )
+        self.assertEqual(self.client.delete(f"/api/users/{target.pk}/").status_code, 200)
+
+        with patch.dict(os.environ, SEED_ENV):
+            call_command("seed_demo", verbosity=0)
+        target.refresh_from_db()
+        self.assertTrue(target.is_active)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {old_access}")
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+        self.client.credentials()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/refresh/", {"refresh": old_refresh}, format="json"
+            ).status_code,
+            401,
+        )
+        self.assertEqual(target.token_version, initial_version + 2)
 
     def test_seed_updates_demo_password_when_env_changes(self):
         with patch.dict(os.environ, SEED_ENV):
@@ -437,12 +664,14 @@ class StrictInputValidationTests(APITestCase):
                 self.assertEqual(response.status_code, 400)
 
     def test_very_long_digit_quantity_returns_400(self):
-        response = self.client.post(
-            "/api/pallets/load/",
-            {**self.base, "quantity": "9" * 5000},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 400)
+        for digit_count in (4301, 5000):
+            with self.subTest(digit_count=digit_count):
+                response = self.client.post(
+                    "/api/pallets/load/",
+                    {**self.base, "quantity": "9" * digit_count},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
 
     def test_malformed_unload_payloads_return_400(self):
         for payload in (
@@ -515,6 +744,45 @@ class ConcurrencyTests(TransactionTestCase):
             return response.status_code
         finally:
             connections.close_all()
+
+    def _reset_password(self, password, barrier, target_id, admin_token):
+        client = APIClient(raise_request_exception=True)
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {admin_token}")
+        barrier.wait(timeout=15)
+        try:
+            response = client.patch(
+                f"/api/users/{target_id}/", {"password": password}, format="json"
+            )
+            return response.status_code, response.content.decode()
+        finally:
+            connections.close_all()
+
+    def test_concurrent_password_resets_do_not_lose_token_version_updates(self):
+        admin = User.objects.create_user(
+            username="reset_admin", password="***", role="ADMIN"
+        )
+        admin_token = versioned_access_token(admin)
+        initial_version = self.user.token_version
+        passwords = [f"ConcurrentPass{i}!" for i in range(8)]
+        barrier = threading.Barrier(len(passwords))
+
+        with ThreadPoolExecutor(max_workers=len(passwords)) as pool:
+            results = list(
+                pool.map(
+                    lambda password: self._reset_password(
+                        password, barrier, self.user.pk, admin_token
+                    ),
+                    passwords,
+                )
+            )
+
+        statuses = [status for status, _ in results]
+        self.assertEqual(statuses, [200] * len(passwords), msg=str(results))
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.token_version, initial_version + len(passwords))
+        self.assertTrue(
+            any(self.user.check_password(password) for password in passwords)
+        )
 
     def test_two_simultaneous_loads_to_same_cell(self):
         barrier = threading.Barrier(2)

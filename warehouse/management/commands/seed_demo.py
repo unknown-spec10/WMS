@@ -6,6 +6,7 @@ from datetime import timedelta
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 from warehouse.models import (
@@ -141,14 +142,33 @@ class Command(BaseCommand):
 
     @staticmethod
     def _seed_user(User, username, password, role, is_staff=False):
-        user, _ = User.objects.update_or_create(
-            username=username,
-            defaults={"role": role, "is_active": True, "is_staff": is_staff},
-        )
-        # Only bump token_version when the password actually changed, so
-        # unchanged re-runs do not invalidate live tokens.
-        if not user.check_password(password):
+        if len(username) > 150:
+            raise CommandError("Demo usernames must be no more than 150 characters.")
+        user = User.objects.select_for_update().filter(username=username).first()
+        if user is None:
+            return User.objects.create_user(
+                username=username,
+                password=password,
+                role=role,
+                is_active=True,
+                is_staff=is_staff,
+            )
+
+        password_changed = not user.check_password(password)
+        reactivating = not user.is_active
+        role_changed = user.role != role
+        user.role = role
+        user.is_active = True
+        user.is_staff = is_staff
+        update_fields = ["role", "is_active", "is_staff"]
+        if password_changed:
             user.set_password(password)
-            user.token_version += 1
-            user.save(update_fields=["password", "token_version"])
+            update_fields.append("password")
+        # Re-runs with unchanged credentials stay idempotent, but reactivation,
+        # password replacement and role resets invalidate all existing tokens.
+        if password_changed or reactivating or role_changed:
+            user.token_version = F("token_version") + 1
+            update_fields.append("token_version")
+        user.save(update_fields=update_fields)
+        user.refresh_from_db()
         return user

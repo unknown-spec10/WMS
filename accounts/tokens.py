@@ -31,7 +31,7 @@ class VersionedTokenRefreshSerializer(TokenRefreshSerializer):
         try:
             data = super().validate(attrs)
             refresh = RefreshToken(attrs["refresh"])
-        except TokenError as exc:
+        except (TokenError, User.DoesNotExist) as exc:
             raise AuthenticationFailed(INVALID_REFRESH_MESSAGE) from exc
 
         try:

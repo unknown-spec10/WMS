@@ -1,5 +1,6 @@
 from django.contrib.auth import authenticate, get_user_model
 from django.db import IntegrityError
+from django.db.models import F
 from rest_framework import status
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -24,6 +25,18 @@ from .tokens import (
 )
 
 User = get_user_model()
+
+
+def _is_username_uniqueness_error(exc):
+    cause = exc.__cause__
+    constraint = getattr(getattr(cause, "diag", None), "constraint_name", None)
+    if constraint == "accounts_user_username_key":
+        return True
+    message = str(cause or exc).lower()
+    is_unique_error = "unique constraint failed" in message or (
+        "duplicate key value violates unique constraint" in message
+    )
+    return is_unique_error and "accounts_user.username" in message
 
 
 class LoginView(APIView):
@@ -103,8 +116,11 @@ class UserListCreateView(APIView):
         serializer.is_valid(raise_exception=True)
         try:
             user = serializer.save()
-        except IntegrityError:
-            # Another admin created the same username between validation and save.
+        except IntegrityError as exc:
+            # Only a username uniqueness race is a client error. Other database
+            # integrity failures must remain visible rather than being masked.
+            if not _is_username_uniqueness_error(exc):
+                raise
             return Response(
                 {"username": ["A user with that username already exists."]},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -159,9 +175,12 @@ class UserDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Soft revocation keeps historical StockMovement FKs intact.
+        # Soft revocation keeps historical StockMovement FKs intact. The state
+        # change and token-version bump are one atomic database update.
+        User.objects.filter(pk=user.pk, is_active=True).update(
+            is_active=False, token_version=F("token_version") + 1
+        )
         user.is_active = False
-        user.save(update_fields=["is_active"])
         return Response(
             {"detail": "User access removed.", "id": user.pk, "is_active": False},
             status=status.HTTP_200_OK,

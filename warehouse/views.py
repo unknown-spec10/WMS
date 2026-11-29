@@ -2,6 +2,7 @@
 
 import random
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 
 from django.db import IntegrityError, OperationalError, connection, transaction
@@ -50,6 +51,16 @@ def retry_write(operation):
             time.sleep(random.uniform(0.02, 0.1))
 
 
+@contextmanager
+def dashboard_snapshot():
+    """Use one repeatable-read snapshot on PostgreSQL, one transaction elsewhere."""
+    with transaction.atomic():
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        yield
+
+
 def occupancy_counts():
     occupied = Pallet.objects.filter(is_active=True).count()
     return occupied, TOTAL_STORAGE - occupied
@@ -91,6 +102,8 @@ def build_history(today, occupied=None, free=None):
     bar can never disagree with their KPI or pallet list.
     """
     live_occupied, live_free = occupied, free
+    if occupied is not None and free is None:
+        live_free = TOTAL_STORAGE - occupied
     snapshots = {
         item.date: item
         for item in DailyOccupancySnapshot.objects.filter(
@@ -362,9 +375,10 @@ class DashboardView(APIView):
     permission_classes = (IsAuditorOrAdmin,)
 
     def get(self, request):
-        # One consistent snapshot: all reads happen in a single transaction and
-        # every live count is derived from the same materialized pallet list.
-        with transaction.atomic():
+        # One consistent snapshot: PostgreSQL uses REPEATABLE READ so separate
+        # statements cannot observe different commits. Live counts are derived
+        # from the same materialized pallet list on every backend.
+        with dashboard_snapshot():
             active_pallets = list(
                 Pallet.objects.filter(is_active=True).select_related("location")
             )
