@@ -7,8 +7,8 @@ in a separate repository; there is no UI in this repository.
 
 - Public API repository: https://github.com/unknown-spec10/WMS
 - Public UI repository: https://github.com/unknown-spec10/WMS-UI
-- Hosted API: _pending deployment_
-- Hosted UI/login: _pending deployment_
+- Hosted API: https://wms-api-7fbc.onrender.com
+- Hosted UI/login: https://wms-ui-mu.vercel.app
 
 ## Tested runtime
 
@@ -136,6 +136,7 @@ warehouse/    Location, Pallet, StockMovement, Shuttle, snapshots, load/unload, 
 
 - `python manage.py test --noinput -v 1` — **67 passed**.
 - `manage.py check`, migration drift check and `pip check` passed.
+- Hosted verification: `/health/` returned 200 with `database: ok`; real login and load/unload succeeded against Supabase; the Vercel-hosted UI passed the full 37-test Playwright suite against this API.
 - Extreme local stress: zero HTTP 500s across 144 malformed-input cases; zero inconsistent map/dashboard responses across 664 concurrent read samples; 500 mixed load/unload operations completed without a 500.
 
 ## Known risks / notes
