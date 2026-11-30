@@ -137,6 +137,7 @@ warehouse/    Location, Pallet, StockMovement, Shuttle, snapshots, load/unload, 
 - `python manage.py test --noinput -v 1` — **67 passed**.
 - `manage.py check`, migration drift check and `pip check` passed.
 - Hosted verification: `/health/` returned 200 with `database: ok`; real login and load/unload succeeded against Supabase; the Vercel-hosted UI passed the full 37-test Playwright suite against this API.
+- Hosted concurrency stress after the threaded Gunicorn fix: 64 duplicate loads produced 1×201 and 63×409; 24 distinct-cell loads all returned 201; 32 duplicate unloads produced 1×200 and 31×409; 500 mixed churn operations and 144 malformed inputs produced zero 500s; 112 concurrent map/dashboard reads produced zero inconsistencies and no worker timeout recurred.
 - Extreme local stress: zero HTTP 500s across 144 malformed-input cases; zero inconsistent map/dashboard responses across 664 concurrent read samples; 500 mixed load/unload operations completed without a 500.
 
 ## Known risks / notes
