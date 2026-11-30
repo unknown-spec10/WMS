@@ -82,7 +82,7 @@ the six `EVAL_*` variables is missing.
 Production (e.g. Render):
 
 ```powershell
-gunicorn wms_backend.wsgi:application --bind 0.0.0.0:$PORT
+gunicorn wms_backend.wsgi:application --bind 0.0.0.0:$PORT --worker-class gthread --workers 1 --threads 8 --timeout 120
 ```
 
 `render.yaml` provides a free Render web service configured for Supabase
