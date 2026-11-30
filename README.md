@@ -8,7 +8,7 @@ in a separate repository; there is no UI in this repository.
 - Public API repository: https://github.com/unknown-spec10/WMS
 - Public UI repository: https://github.com/unknown-spec10/WMS-UI
 - Hosted API: https://wms-api-7fbc.onrender.com
-- Hosted UI/login: https://wms-ui-mu.vercel.app
+- Hosted UI/login: https://wms-ui-mu.vercel.app/login
 
 ## Tested runtime
 
@@ -87,8 +87,8 @@ gunicorn wms_backend.wsgi:application --bind 0.0.0.0:$PORT --worker-class gthrea
 
 `render.yaml` provides a free Render web service configured for Supabase
 PostgreSQL. The build command installs dependencies, applies migrations and runs
-the idempotent demo seeder. Render prompts for `DATABASE_URL`, the three demo
-passwords and the UI CORS origin when the Blueprint is first created. The free
+the idempotent demo seeder. Render prompts for `DATABASE_URL`, `DJANGO_ALLOWED_HOSTS`,
+the three demo passwords and the UI CORS origin when the Blueprint is first created. The free
 service may cold start after 15 minutes; Supabase free projects can pause after
 prolonged inactivity, so the hosted demo should be exercised before submission.
 
