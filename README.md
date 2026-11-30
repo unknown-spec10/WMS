@@ -85,12 +85,12 @@ Production (e.g. Render):
 gunicorn wms_backend.wsgi:application --bind 0.0.0.0:$PORT
 ```
 
-`render.yaml` provides a free Render web service plus a free Render Postgres
-database. The build command installs dependencies, applies migrations and runs
-the idempotent demo seeder. Render prompts for the three demo passwords and the
-UI CORS origin when the Blueprint is first created. The free service may cold
-start after 15 minutes; the free database expires 30 days after creation, which
-covers the assessment's 14-day post-deadline availability window.
+`render.yaml` provides a free Render web service configured for Supabase
+PostgreSQL. The build command installs dependencies, applies migrations and runs
+the idempotent demo seeder. Render prompts for `DATABASE_URL`, the three demo
+passwords and the UI CORS origin when the Blueprint is first created. The free
+service may cold start after 15 minutes; Supabase free projects can pause after
+prolonged inactivity, so the hosted demo should be exercised before submission.
 
 ## REST API contract
 

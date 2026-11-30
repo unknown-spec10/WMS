@@ -9,13 +9,11 @@ services:
     healthCheckPath: /health/
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: wms-db
-          property: connectionString
+        sync: false
       - key: DJANGO_DEBUG
         value: "false"
       - key: DB_SSL_REQUIRE
-        value: "false"
+        value: "true"
       - key: DJANGO_SECRET_KEY
         generateValue: true
       - key: DJANGO_ALLOWED_HOSTS
@@ -34,8 +32,3 @@ services:
         sync: false
       - key: EVAL_TECHNICIAN_PASSWORD
         sync: false
-
-databases:
-  - name: wms-db
-    plan: free
-    region: oregon
